@@ -383,23 +383,39 @@ export async function ensureFirebaseUserAccount(
   overrides?: { username?: string; displayName?: string }
 ): Promise<{ user: ExtendedPlatformUser; isNewUser: boolean }> {
   const uid = fbUser.uid;
-  const isBootstrapAdmin = isBootstrapAdminEmail(fbUser.email, fbUser.emailVerified);
   const userPath = `users/${uid}`;
+  const adminPermissions = {
+    canViewRevenue: true,
+    canViewTransactions: true,
+    canCreateInvoices: true,
+    canApprovePayments: true,
+    canManagePlans: true,
+    canViewUsers: true,
+    canManageSubscriptions: true,
+    canExportReports: true,
+  };
+  const defaultPermissions = {
+    canViewRevenue: false,
+    canViewTransactions: false,
+    canCreateInvoices: false,
+    canApprovePayments: false,
+    canManagePlans: false,
+    canViewUsers: false,
+    canManageSubscriptions: false,
+    canExportReports: false,
+  };
 
-  // Ensure admin marker doc exists for bootstrapped admin
-  if (isBootstrapAdmin) {
-    try {
-      const adminSnap = await getDoc(doc(db, 'admins', uid));
-      if (!adminSnap.exists()) {
-        await setDoc(doc(db, 'admins', uid), {
-          uid,
-          email: fbUser.email || '',
-          grantedAt: nowIso(),
-        });
-      }
-    } catch (err) {
-      console.warn('Admin marker ensure failed:', err);
+  // Check if the first-account admin sentinel has already been claimed
+  let adminClaimed = false;
+  let isFirstAdminOwner = false;
+  try {
+    const bootSnap = await getDoc(doc(db, 'appConfig', 'adminBootstrap'));
+    if (bootSnap.exists()) {
+      adminClaimed = true;
+      isFirstAdminOwner = (bootSnap.data() as { adminUid?: string })?.adminUid === uid;
     }
+  } catch {
+    adminClaimed = false;
   }
 
   // Check if user already exists
@@ -410,10 +426,94 @@ export async function ensureFirebaseUserAccount(
     handleFirestoreError(err, OperationType.GET, userPath);
   }
 
+  const buildNewUserDoc = (asAdmin: boolean): ExtendedPlatformUser => {
+    const baseEmailUser = (fbUser.email || 'learner').split('@')[0];
+    const cleanUsername = safeHandle(overrides?.username || baseEmailUser, 'learner');
+    const now = nowIso();
+    return sanitizeForFirestore({
+      id: uid,
+      email: (fbUser.email || '').slice(0, 200),
+      username: cleanUsername,
+      displayName: String(overrides?.displayName || fbUser.displayName || cleanUsername).slice(0, 80),
+      role: asAdmin ? 'admin' : 'user',
+      status: 'active',
+      planId: asAdmin ? 'unlimited' : 'free',
+      unlimited: asAdmin,
+      avatar: fbUser.photoURL && fbUser.photoURL.startsWith('https://') ? fbUser.photoURL : 'preset:duo',
+      bio: '',
+      phone: '',
+      cefrGoal: 'A1',
+      dailyGoalXp: 50,
+      permissions: asAdmin ? adminPermissions : defaultPermissions,
+      notes: '',
+      createdAt: now,
+      lastLoginAt: now,
+      lastSeenAt: now,
+      aiCallsToday: 0,
+      aiCallsDate: todayStr(),
+      shareHandle: `${cleanUsername}_${uid.slice(0, 4).toLowerCase()}`.slice(0, 32),
+      coverTheme: 'emerald',
+      avatarFrame: asAdmin ? 'gold' : 'emerald',
+      qrTheme: 'emerald',
+      country: '',
+      learningFocus: 'general',
+      isPublicProfile: true,
+      publicStats: { xp: 0, streak: 0, lessons: 0, level: 'A1' },
+      coins: asAdmin ? 9999 : 150,
+      gems: asAdmin ? 9999 : 350,
+      elo: 1000,
+      league: 'bronze',
+      title: asAdmin ? 'مؤسس المنصة' : '',
+      badges: ['first_step'],
+      inventory: [],
+      referralCode: `DUO${uid.slice(0, 5).toUpperCase()}`,
+      referralsCount: 0,
+      warnings: 0,
+      banReason: '',
+      readNotificationIds: [],
+    });
+  };
+
   if (snap.exists()) {
     const existing = snap.data() as ExtendedPlatformUser;
-    // Check admin marker in Firestore too (in case another admin promoted them)
-    let isAdminInDb = isBootstrapAdmin;
+
+    // If no admin has been claimed yet, atomically promote this first account
+    if (!adminClaimed) {
+      const now = nowIso();
+      const promoted: ExtendedPlatformUser = sanitizeForFirestore({
+        ...existing,
+        role: 'admin',
+        status: 'active',
+        planId: 'unlimited',
+        unlimited: true,
+        permissions: adminPermissions,
+        avatarFrame: existing.avatarFrame || 'gold',
+        title: existing.title || 'مؤسس المنصة',
+        lastLoginAt: now,
+        lastSeenAt: now,
+      });
+      try {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'appConfig', 'adminBootstrap'), {
+          adminUid: uid,
+          claimedAt: now,
+        });
+        batch.set(doc(db, 'admins', uid), {
+          uid,
+          email: (fbUser.email || '').slice(0, 200),
+          grantedAt: now,
+        });
+        batch.set(doc(db, 'users', uid), promoted);
+        await batch.commit();
+        void syncPublicProfileDoc(promoted);
+        return { user: promoted, isNewUser: false };
+      } catch {
+        // Another account claimed admin concurrently — fall through to normal hydration
+      }
+    }
+
+    // Check admin marker in Firestore (covers first admin + any user promoted by admin later)
+    let isAdminInDb = isFirstAdminOwner;
     if (!isAdminInDb) {
       try {
         const marker = await getDoc(doc(db, 'admins', uid));
@@ -423,24 +523,17 @@ export async function ensureFirebaseUserAccount(
       }
     }
 
-    const desiredRole: UserRole = isBootstrapAdmin
+    const desiredRole: UserRole = isAdminInDb
       ? 'admin'
-      : isAdminInDb
-        ? 'admin'
-        : existing.role === 'accountant'
-          ? 'accountant'
-          : 'user';
+      : existing.role === 'accountant'
+        ? 'accountant'
+        : 'user';
 
     const desiredUnlimited = desiredRole === 'admin' ? true : Boolean(existing.unlimited);
     const patch: Partial<ExtendedPlatformUser> = {
       lastLoginAt: nowIso(),
       lastSeenAt: nowIso(),
     };
-    if (isBootstrapAdmin && (existing.role !== 'admin' || !existing.unlimited)) {
-      patch.role = 'admin';
-      patch.unlimited = true;
-    }
-    // If user linked Google or changed email, keep real email synced
     if (fbUser.email && fbUser.email !== existing.email && !fbUser.email.endsWith('@duoarabic.app')) {
       patch.email = fbUser.email.slice(0, 200);
     }
@@ -462,80 +555,51 @@ export async function ensureFirebaseUserAccount(
     return { user: updated, isNewUser: false };
   }
 
-  // Create brand-new account document
-  const baseEmailUser = (fbUser.email || 'learner').split('@')[0];
-  const cleanUsername = safeHandle(overrides?.username || baseEmailUser, 'learner');
-  const now = nowIso();
-  const newUser: ExtendedPlatformUser = sanitizeForFirestore({
-    id: uid,
-    email: (fbUser.email || '').slice(0, 200),
-    username: cleanUsername,
-    displayName: String(overrides?.displayName || fbUser.displayName || cleanUsername).slice(0, 80),
-    role: isBootstrapAdmin ? 'admin' : 'user',
-    status: 'active',
-    planId: isBootstrapAdmin ? 'unlimited' : 'free',
-    unlimited: isBootstrapAdmin,
-    avatar: fbUser.photoURL && fbUser.photoURL.startsWith('https://') ? fbUser.photoURL : 'preset:duo',
-    bio: '',
-    phone: '',
-    cefrGoal: 'A1',
-    dailyGoalXp: 50,
-    permissions: isBootstrapAdmin
-      ? {
-          canViewRevenue: true,
-          canViewTransactions: true,
-          canCreateInvoices: true,
-          canApprovePayments: true,
-          canManagePlans: true,
-          canViewUsers: true,
-          canManageSubscriptions: true,
-          canExportReports: true,
-        }
-      : {
-          canViewRevenue: false,
-          canViewTransactions: false,
-          canCreateInvoices: false,
-          canApprovePayments: false,
-          canManagePlans: false,
-          canViewUsers: false,
-          canManageSubscriptions: false,
-          canExportReports: false,
-        },
-    notes: '',
-    createdAt: now,
-    lastLoginAt: now,
-    lastSeenAt: now,
-    aiCallsToday: 0,
-    aiCallsDate: todayStr(),
-    shareHandle: `${cleanUsername}_${uid.slice(0, 4).toLowerCase()}`.slice(0, 32),
-    coverTheme: 'emerald',
-    avatarFrame: isBootstrapAdmin ? 'gold' : 'emerald',
-    qrTheme: 'emerald',
-    country: '',
-    learningFocus: 'general',
-    isPublicProfile: true,
-    publicStats: { xp: 0, streak: 0, lessons: 0, level: 'A1' },
-    coins: isBootstrapAdmin ? 9999 : 150,
-    gems: isBootstrapAdmin ? 9999 : 350,
-    elo: 1000,
-    league: 'bronze',
-    title: isBootstrapAdmin ? 'مؤسس المنصة' : '',
-    badges: ['first_step'],
-    inventory: [],
-    referralCode: `DUO${uid.slice(0, 5).toUpperCase()}`,
-    referralsCount: 0,
-    warnings: 0,
-    banReason: '',
-    readNotificationIds: [],
-  });
+  // Brand-new account: if no admin exists yet, atomically claim first-account admin (Google OR username/password)
+  if (!adminClaimed) {
+    const now = nowIso();
+    const adminUser = buildNewUserDoc(true);
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'appConfig', 'adminBootstrap'), {
+        adminUid: uid,
+        claimedAt: now,
+      });
+      batch.set(doc(db, 'admins', uid), {
+        uid,
+        email: (fbUser.email || '').slice(0, 200),
+        grantedAt: now,
+      });
+      batch.set(doc(db, 'users', uid), adminUser);
+      await batch.commit();
 
+      if (fbUser.email) {
+        await claimUsernameMapping(uid, adminUser.username, fbUser.email).catch(() => {});
+      }
+      void syncPublicProfileDoc(adminUser);
+      return { user: adminUser, isNewUser: true };
+    } catch {
+      // Either another account claimed admin first, OR a concurrent auth listener for this same user already created it
+      try {
+        const retrySnap = await getDoc(doc(db, 'users', uid));
+        if (retrySnap.exists()) {
+          return { user: retrySnap.data() as ExtendedPlatformUser, isNewUser: false };
+        }
+      } catch {
+        // continue to standard user creation
+      }
+    }
+  }
+
+  // Standard user creation (after first admin has already been claimed)
+  const newUser = buildNewUserDoc(false);
   try {
     await setDoc(doc(db, 'users', uid), newUser);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, userPath);
   }
   if (fbUser.email) {
-    await claimUsernameMapping(uid, cleanUsername, fbUser.email).catch(() => {});
+    await claimUsernameMapping(uid, newUser.username, fbUser.email).catch(() => {});
   }
   void syncPublicProfileDoc(newUser);
   return { user: newUser, isNewUser: true };

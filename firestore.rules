@@ -40,17 +40,16 @@ service cloud.firestore {
         && request.auth.token.email_verified == true;
     }
 
-    // Bootstrapped primary admin (runtime User Email with strict email_verified check)
-    function isBootstrapAdmin() {
-      return isVerified()
-        && ('email' in request.auth.token)
-        && request.auth.token.email == 'ahmedhamamm1001@gmail.com';
+    // First-account atomic admin bootstrap check (works for both Google and username/password)
+    function isFirstAdminClaimantAfter(uid) {
+      return isOwner(uid)
+        && !exists(/databases/$(database)/documents/appConfig/adminBootstrap)
+        && existsAfter(/databases/$(database)/documents/appConfig/adminBootstrap)
+        && getAfter(/databases/$(database)/documents/appConfig/adminBootstrap).data.adminUid == uid;
     }
 
     function isAdmin() {
-      return isBootstrapAdmin() || (
-        isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
     function hasAccountantPerm(permKey) {
@@ -267,7 +266,7 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(uid) && isValidAdminMarker(incoming())
         && incoming().uid == uid
-        && (isAdmin() || (isOwner(uid) && isBootstrapAdmin()));
+        && (isFirstAdminClaimantAfter(uid) || isAdmin());
       allow update: if false;
       allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
     }
@@ -301,8 +300,8 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin() || hasAccountantPerm('canViewUsers'));
       allow list: if isAdmin() || hasAccountantPerm('canViewUsers');
 
-      // Owner can self-register as 'user' only (never admin/accountant/unlimited unless bootstrap admin)
-      // Owner fast-path runs first to avoid unnecessary exists() lookups on regular sign-ups
+      // First account ever created (Google OR username/password) atomically claims admin via appConfig/adminBootstrap.
+      // All subsequent accounts can self-register as 'user' only.
       allow create: if isValidId(uid) && isValidUserAccount(incoming(), uid) && (
         (
           isOwner(uid)
@@ -310,11 +309,14 @@ service cloud.firestore {
           && incoming().unlimited == false
           && incoming().status == 'active'
         ) || (
-          isOwner(uid) && isBootstrapAdmin()
+          isFirstAdminClaimantAfter(uid)
+          && incoming().role == 'admin'
+          && incoming().unlimited == true
+          && incoming().status == 'active'
         ) || isAdmin()
       );
 
-      // Tiered updates: Owner fast-path first; Accountant limited to subscription fields; Admin unrestricted
+      // Tiered updates: Owner fast-path first; first-admin atomic promotion; Accountant subscription fields; Admin unrestricted
       allow update: if isValidId(uid) && isValidUserAccount(incoming(), uid) && (
         (
           isOwner(uid)
@@ -336,6 +338,11 @@ service cloud.firestore {
             !('email' in incoming().diff(existing()).affectedKeys())
             || (('email' in request.auth.token) && incoming().email == request.auth.token.email)
           )
+        ) || (
+          isFirstAdminClaimantAfter(uid)
+          && incoming().role == 'admin'
+          && incoming().unlimited == true
+          && incoming().status == 'active'
         ) || (
           hasAccountantPerm('canManageSubscriptions')
           && incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'unlimited', 'notes', 'lastSeenAt'])
@@ -400,6 +407,19 @@ service cloud.firestore {
     // ============================================================
     // Global App Config (Site, Points Engine, Moderation)
     // ============================================================
+    // One-time immutable sentinel: locks in the very first account as platform admin
+    match /appConfig/adminBootstrap {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && !exists(/databases/$(database)/documents/appConfig/adminBootstrap)
+        && incoming().keys().hasAll(['adminUid', 'claimedAt'])
+        && incoming().keys().hasOnly(['adminUid', 'claimedAt'])
+        && incoming().adminUid == request.auth.uid
+        && incoming().claimedAt is string && incoming().claimedAt.size() <= 40;
+      allow update, delete: if false;
+    }
+
     match /appConfig/site {
       allow get: if true;
       allow create, update: if isAdmin() && isValidSiteConfig(incoming());
