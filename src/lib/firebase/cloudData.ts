@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   orderBy,
@@ -355,17 +356,31 @@ export async function syncPublicProfileDoc(user: ExtendedPlatformUser): Promise<
   }
 }
 
-export async function lookupUsernameAuthEmail(username: string): Promise<string | null> {
+export async function lookupUsernameRecord(
+  username: string
+): Promise<{ uid: string; authEmail: string } | null> {
   const clean = username.trim().toLowerCase();
   if (!/^[a-z0-9._-]{3,32}$/.test(clean)) return null;
+  const ref = doc(db, 'usernames', clean);
   try {
-    const snap = await getDoc(doc(db, 'usernames', clean));
+    let snap;
+    try {
+      snap = await getDocFromServer(ref);
+    } catch {
+      snap = await getDoc(ref);
+    }
     if (!snap.exists()) return null;
-    const data = snap.data() as { authEmail?: string };
-    return data.authEmail || null;
+    const data = snap.data() as { uid?: string; authEmail?: string };
+    if (!data.authEmail) return null;
+    return { uid: data.uid || '', authEmail: data.authEmail };
   } catch {
     return null;
   }
+}
+
+export async function lookupUsernameAuthEmail(username: string): Promise<string | null> {
+  const rec = await lookupUsernameRecord(username);
+  return rec ? rec.authEmail : null;
 }
 
 export async function claimUsernameMapping(uid: string, username: string, authEmail: string): Promise<void> {
@@ -677,7 +692,11 @@ export async function fetchPublicProfileByHandle(handle: string): Promise<Public
   }
 }
 
-export async function deleteAllUserCloudData(uid: string, shareHandle?: string): Promise<void> {
+export async function deleteAllUserCloudData(
+  uid: string,
+  shareHandle?: string,
+  username?: string
+): Promise<void> {
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'users', uid));
@@ -686,6 +705,9 @@ export async function deleteAllUserCloudData(uid: string, shareHandle?: string):
     batch.delete(doc(db, 'userLab', uid));
     if (shareHandle) {
       batch.delete(doc(db, 'publicProfiles', safeHandle(shareHandle, 'user')));
+    }
+    if (username) {
+      batch.delete(doc(db, 'usernames', safeHandle(username, 'learner')));
     }
     await batch.commit();
   } catch (err) {
@@ -765,7 +787,7 @@ export async function adminDeleteUserDoc(targetUid: string, actorUsername: strin
     const snap = await getDoc(doc(db, 'users', targetUid));
     const data = snap.exists() ? (snap.data() as ExtendedPlatformUser) : null;
     await deleteDoc(doc(db, 'admins', targetUid)).catch(() => {});
-    await deleteAllUserCloudData(targetUid, data?.shareHandle || data?.username);
+    await deleteAllUserCloudData(targetUid, data?.shareHandle || data?.username, data?.username);
     await writeAuditLog({
       actorUsername,
       action: 'user.delete',

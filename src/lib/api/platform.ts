@@ -316,14 +316,15 @@ export const platformApi = {
     if (!fbUser) throw new Error('لا يوجد حساب مسجّل حاليًا.');
     const uid = fbUser.uid;
     const handle = cur?.shareHandle || cur?.username;
+    const username = cur?.username;
     try {
-      await deleteAllUserCloudData(uid, handle);
+      await deleteAllUserCloudData(uid, handle, username);
       await deleteUser(fbUser);
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/requires-recent-login') {
         await reauthenticateWithPopup(fbUser, googleProvider);
-        await deleteAllUserCloudData(uid, handle);
+        await deleteAllUserCloudData(uid, handle, username);
         await deleteUser(fbUser);
       } else {
         throw err instanceof Error ? err : new Error('تعذر حذف الحساب.');

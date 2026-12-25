@@ -25,6 +25,7 @@ import {
   fetchPlans,
   fetchSiteConfig,
   lookupUsernameAuthEmail,
+  lookupUsernameRecord,
   type ExtendedPlatformUser,
 } from '@/src/lib/firebase/cloudData';
 import { forceSyncAllNow, startCloudSync, stopCloudSync } from '@/src/lib/firebase/sync';
@@ -215,12 +216,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         throw new Error('كلمة المرور يجب أن تكون 6 أحرف على الأقل.');
       }
 
-      const existingEmail = await lookupUsernameAuthEmail(cleanUser);
-      if (existingEmail) {
-        throw new Error('اسم المستخدم هذا محجوز بالفعل، اختر اسمًا آخر.');
+      const synthEmail = usernameToAuthEmail(cleanUser);
+      const existingRec = await lookupUsernameRecord(cleanUser);
+      if (existingRec && !existingRec.authEmail.toLowerCase().endsWith('@duoarabic.app')) {
+        throw new Error(`اسم المستخدم (@${cleanUser}) مرتبط بحساب Google آخر.`);
       }
 
-      const synthEmail = usernameToAuthEmail(cleanUser);
       const cred = await createUserWithEmailAndPassword(auth, synthEmail, password);
       const finalDisplay = (displayName || cleanUser).trim().slice(0, 80);
       await updateProfile(cred.user, { displayName: finalDisplay }).catch(() => {});
@@ -274,9 +275,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       throw new Error('كلمة المرور يجب أن تكون 6 أحرف على الأقل.');
     }
     const targetEmail = fbUser.email || usernameToAuthEmail(cleanUser);
-    const existingEmail = await lookupUsernameAuthEmail(cleanUser);
-    if (existingEmail && existingEmail.toLowerCase() !== targetEmail.toLowerCase()) {
-      throw new Error('اسم المستخدم هذا محجوز لحساب آخر، اختر اسمًا آخر.');
+    const existingRec = await lookupUsernameRecord(cleanUser);
+    if (
+      existingRec &&
+      existingRec.uid &&
+      existingRec.uid !== fbUser.uid &&
+      !existingRec.authEmail.toLowerCase().endsWith('@duoarabic.app')
+    ) {
+      throw new Error(`اسم المستخدم (@${cleanUser}) مرتبط بحساب آخر بالفعل، اختر اسمًا آخر.`);
     }
     try {
       const credential = EmailAuthProvider.credential(targetEmail, password);
